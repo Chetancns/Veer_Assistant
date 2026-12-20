@@ -1,0 +1,31 @@
+{
+  "memories": [
+    { "id": "cricket", "text": "I like cricket", "status": "saved" },
+    { "id": "jazz", "text": "I enjoy jazz music", "status": "saved" },
+    { "id": "coding", "text": "I like to code in .NET and Node.js", "status": "saved" },
+    { "id": "name", "text": "My name is Morgan", "status": "pending" },
+    { "id": "telescope", "text": "I collect antique telescopes", "status": "deleted" }
+  ],
+  "cases": [
+    { "id": "broad-recall", "query": "What do you remember about me?", "relevant": ["cricket", "jazz", "coding"], "lexical": ["cricket", "jazz", "coding"] },
+    { "id": "music-preference", "query": "Recommend some jazz music", "relevant": ["jazz"], "lexical": ["jazz"] },
+    { "id": "coding-preference", "query": "Help me code a program", "relevant": ["coding"], "lexical": ["coding"] },
+    { "id": "multiple-interests", "query": "Tell me about cricket and jazz", "relevant": ["cricket", "jazz"], "lexical": ["cricket", "jazz"] },
+    { "id": "unrelated", "query": "Calculate 2 plus 2", "relevant": [], "lexical": [] },
+    { "id": "ambiguous", "query": "Do I like hiking?", "relevant": [], "lexical": [] },
+    { "id": "semantic-synonym", "query": "Which sports do I like?", "relevant": ["cricket"], "lexical": [] },
+    { "id": "pending", "query": "What is my name?", "relevant": [], "lexical": [] },
+    { "id": "deleted", "query": "Where are my telescopes?", "relevant": [], "lexical": [] },
+    {
+      "id": "background-follow-up",
+      "query": "What did I just say I like?",
+      "available": ["jazz", "coding", "name"],
+      "relevant": [],
+      "lexical": [],
+      "history": [
+        { "role": "user", "content": "I like cricket" },
+        { "role": "assistant", "content": "Thanks for sharing." }
+      ]
+    }
+  ]
+}
