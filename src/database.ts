@@ -5,6 +5,8 @@ import type { Candidate } from './memory'
 export type Conversation = { id: string; title: string; updated_at: string }
 export type Message = { id: string; conversation_id: string; role: 'user' | 'assistant'; content: string; created_at: string }
 export type Memory = { id: string; text: string; status: 'saved' | 'pending'; source_title: string; created_at: string }
+export type SkillNote = { id: string; text: string; created_at: string }
+export type SkillReminder = { id: string; text: string; due_at: string; notified_at: string | null }
 
 let openStore: Promise<Store> | undefined
 
@@ -74,6 +76,39 @@ export class Store {
 
   async deleteMemory(id: string): Promise<void> {
     await this.db.execute('DELETE FROM memories WHERE id = $1', [id])
+  }
+
+  async addNote(text: string): Promise<void> {
+    await this.db.execute('INSERT INTO skill_notes (id, text, created_at) VALUES ($1, $2, $3)', [crypto.randomUUID(), text, new Date().toISOString()])
+  }
+
+  async notes(): Promise<SkillNote[]> {
+    return this.db.select('SELECT id, text, created_at FROM skill_notes ORDER BY created_at DESC')
+  }
+
+  async deleteNote(id: string): Promise<void> {
+    await this.db.execute('DELETE FROM skill_notes WHERE id = $1', [id])
+  }
+
+  async addReminder(text: string, dueAt: string): Promise<void> {
+    await this.db.execute('INSERT INTO skill_reminders (id, text, due_at, notified_at) VALUES ($1, $2, $3, NULL)', [crypto.randomUUID(), text, dueAt])
+  }
+
+  async reminders(): Promise<SkillReminder[]> {
+    return this.db.select('SELECT id, text, due_at, notified_at FROM skill_reminders ORDER BY due_at')
+  }
+
+  async claimReminder(id: string, now: string): Promise<boolean> {
+    const result = await this.db.execute('UPDATE skill_reminders SET notified_at = $1 WHERE id = $2 AND notified_at IS NULL AND due_at <= $1', [now, id])
+    return result.rowsAffected === 1
+  }
+
+  async releaseReminder(id: string, claimedAt: string): Promise<void> {
+    await this.db.execute('UPDATE skill_reminders SET notified_at = NULL WHERE id = $1 AND notified_at = $2', [id, claimedAt])
+  }
+
+  async deleteReminder(id: string): Promise<void> {
+    await this.db.execute('DELETE FROM skill_reminders WHERE id = $1', [id])
   }
 
   async setting(key: string): Promise<string | undefined> {

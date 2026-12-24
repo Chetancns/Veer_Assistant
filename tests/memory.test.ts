@@ -41,10 +41,10 @@ describe('memory safeguards', () => {
   it('grounds dotted technology names without accepting other rewrites or ambiguous matches', () => {
     const candidate = 'l like Node.js'
     expect(groundMemoryText(candidate, 'and l like Node Js')).toBe('l like Node Js')
-    expect(groundMemoryText(candidate, 'l like Node Js and l like Node Js')).toBe(candidate)
-    expect(groundMemoryText(candidate, 'l love Node Js')).toBe(candidate)
-    expect(groundMemoryText(candidate, 'l like Node JsX')).toBe(candidate)
-    expect(groundMemoryText(candidate, `l like Node${' '.repeat(240)}Js`)).toBe(candidate)
+    expect(groundMemoryText(candidate, 'l like Node Js and l like Node Js')).toBeNull()
+    expect(groundMemoryText(candidate, 'l love Node Js')).toBeNull()
+    expect(groundMemoryText(candidate, 'l like Node JsX')).toBeNull()
+    expect(groundMemoryText(candidate, `l like Node${' '.repeat(240)}Js`)).toBeNull()
   })
 
   it('rejects malformed or oversized model output', () => {

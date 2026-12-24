@@ -30,7 +30,7 @@ export type Candidate =
 export type MemoryDecision = 'save' | 'review' | 'omit'
 
 const secretPattern =
-  /\b(passwords?|passcodes?|secrets?|credentials?|api[\s_-]?keys?|access[\s_-]?tokens?|private[\s_-]?keys?|cvv|social security|ssn|otp|one.time.codes?)\b/i
+  /\b(passwords?|passcodes?|pins?|secrets?|credentials?|api[\s_-]?keys?|access[\s_-]?tokens?|private[\s_-]?keys?|cvv|social security|ssn|otp|one.time.codes?)\b/i
 
 const sensitivePattern =
   /\b(health|medical|diagnos\w*|disease|medication|religio\w*|politic\w*|sexual\w*|ethnic\w*|race|biometric\w*|financial|bank|income|salary|address|phone|email|birth|age|passport|relationship|employment|employer|immigration|legal|union)\b/i
@@ -63,18 +63,13 @@ export function groundMemoryText(
   text: string,
   source: string
 ): string | null {
-  const normalizedCandidate = normalizeMemory(text)
-  const normalizedSource = normalizeMemory(source)
-
-  if (!normalizedCandidate || !normalizedSource) {
-    return null
-  }
-
-  if (!normalizedSource.includes(normalizedCandidate)) {
-    return null
-  }
-
-  return text.trim()
+  const candidate = text.trim()
+  if (!candidate || !source.trim()) return null
+  const escaped = candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = escaped.replace(/Node\\\.js/gi, 'Node(?:\\.|\\s+)js').replace(/\s+/g, '\\s+')
+  const matches = [...source.matchAll(new RegExp(`(?<![\\p{L}\\p{N}_])${pattern}(?![\\p{L}\\p{N}_])`, 'giu'))]
+  if (matches.length !== 1 || matches[0][0].length > 240) return null
+  return matches[0][0]
 }
 
 export function memoryDecision(
@@ -89,7 +84,11 @@ export function memoryDecision(
   }
 
   // Never intentionally store credentials or secrets.
-  if (secretPattern.test(text)) {
+  if (secretPattern.test(text) || secretPattern.test(source)) {
+    return 'omit'
+  }
+
+  if (/\?\s*$/.test(source) || /\?/.test(text) || !/^(?:(?:and|but)\s+)?(?:I\b|[Mm]y\b|l\s+(?=like\b))/.test(text)) {
     return 'omit'
   }
 
@@ -101,7 +100,8 @@ export function memoryDecision(
   // Potentially sensitive information requires user approval.
   if (
     candidate.sensitivity === 'sensitive' ||
-    sensitivePattern.test(text)
+    sensitivePattern.test(text) ||
+    sensitivePattern.test(source)
   ) {
     return 'review'
   }

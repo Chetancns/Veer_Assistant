@@ -50,12 +50,12 @@ describe('local model transport', () => {
     await expect(extractMemories('local:latest', 'hello', new AbortController().signal)).rejects.toThrow()
   })
 
-  it('omits model output that is not grounded in the user text', async () => {
+  it('uses the original wording when grounding a recognized technology name', async () => {
     transport.mockResolvedValueOnce(Response.json({ message: { content: JSON.stringify({ facts: [
       { text: 'and l like to code in .NET and Node.js', category: 'preference', sensitivity: 'non_sensitive' },
     ] }) } }))
     await expect(extractMemories('local:latest', 'and l like to code in .net and Node Js', new AbortController().signal))
-      .resolves.toEqual([])
+      .resolves.toEqual([{ text: 'and l like to code in .net and Node Js', category: 'preference', sensitivity: 'non_sensitive' }])
   })
 
   it('streams text through the local AI SDK provider', async () => {

@@ -1,18 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUp, Brain, Check, ChevronDown, CircleHelp, Database, Edit3, LoaderCircle, LockKeyhole, MessageSquare, Mic, Plus, RefreshCw, Settings, ShieldCheck, Square, Trash2, Volume2, X } from 'lucide-react'
+import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
+import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart'
+import { ArrowUp, Brain, Check, ChevronDown, CircleHelp, ClipboardList, Database, Edit3, LoaderCircle, LockKeyhole, MessageSquare, Mic, Plus, RefreshCw, Settings, ShieldCheck, Square, Trash2, Volume2, X } from 'lucide-react'
 import { assistantSettingsSchema, defaultAssistantSettings } from './assistant-settings'
 import type { AssistantSettings } from './assistant-settings'
 import { Store } from './database'
-import type { Conversation, Memory, Message } from './database'
+import type { Conversation, Memory, Message, SkillNote, SkillReminder } from './database'
 import { extractMemories, listModels, streamReply } from './local-ai'
 import { MemoryQueue } from './memory-queue'
 import { MarkdownMessage } from './MarkdownMessage'
 import { defaultVoiceSettings, voiceSettingsSchema } from './voice'
 import type { VoiceSettings } from './voice'
 import { useVoice } from './use-voice'
+import { useWake } from './use-wake'
+import { parseSkillCommand } from './skills'
+import { addMeasurement, summarizeMeasurements } from './performance'
+import type { Measurements, MetricName } from './performance'
 import './App.css'
 
-type View = 'chat' | 'memory' | 'settings'
+type View = 'chat' | 'memory' | 'settings' | 'skills'
 type Notice = { kind: 'error' | 'info'; text: string }
 
 function messageOf(error: unknown): string {
@@ -25,6 +31,10 @@ function App() {
   const [selectedId, setSelectedId] = useState<string>()
   const [messages, setMessages] = useState<Message[]>([])
   const [memories, setMemories] = useState<Memory[]>([])
+  const [skillsEnabled, setSkillsEnabled] = useState(false)
+  const [notes, setNotes] = useState<SkillNote[]>([])
+  const [reminders, setReminders] = useState<SkillReminder[]>([])
+  const [reminderTime, setReminderTime] = useState(() => Date.now())
   const [models, setModels] = useState<string[]>([])
   const [model, setModel] = useState('')
   const [autoMemory, setAutoMemory] = useState(true)
@@ -34,6 +44,10 @@ function App() {
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(defaultVoiceSettings)
   const [voiceDraft, setVoiceDraft] = useState<VoiceSettings>(defaultVoiceSettings)
   const [savingVoice, setSavingVoice] = useState(false)
+  const [autostart, setAutostart] = useState<boolean>()
+  const [savingAutostart, setSavingAutostart] = useState(false)
+  const [metricsEnabled, setMetricsEnabled] = useState(false)
+  const [measurements, setMeasurements] = useState<Measurements>({})
   const [view, setView] = useState<View>('chat')
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
@@ -45,10 +59,34 @@ function App() {
   const [editText, setEditText] = useState('')
   const [deleteId, setDeleteId] = useState<string>()
   const controller = useRef<AbortController | null>(null)
+  const createdConversation = useRef<string | undefined>(undefined)
+  const wakeNavigation = useRef(false)
+  const savedVoiceSettings = useRef(false)
+  const speechDefaultApplied = useRef(false)
+  const turnStarted = useRef<number | undefined>(undefined)
+  const firstTextAt = useRef<number | undefined>(undefined)
+  const metricsEnabledRef = useRef(false)
   const memoryQueue = useRef<MemoryQueue | null>(null)
   const memoryRefreshVersion = useRef(0)
   const transcriptEnd = useRef<HTMLDivElement>(null)
-  const voice = useVoice(voiceSettings, (text) => setInput((current) => current ? `${current.trimEnd()} ${text}` : text), (text) => setNotice({ kind: 'error', text }))
+  const voice = useVoice(voiceSettings, (text, autoSend) => {
+    if (autoSend && !busy && !controller.current && !input.trim()) {
+      setInput(text)
+      void sendMessage(text)
+    } else {
+      setInput((current) => current ? `${current.trimEnd()} ${text}` : text)
+      if (autoSend) setNotice({ kind: 'info', text: 'Review the transcript before sending; a draft or response is already in progress.' })
+    }
+  }, (text) => setNotice({ kind: 'error', text }), (milliseconds) => recordMetric('transcription', milliseconds), (now) => {
+    if (turnStarted.current !== undefined) recordMetric('first-speech', now - turnStarted.current)
+    if (firstTextAt.current !== undefined) recordMetric('text-to-speech', now - firstTextAt.current)
+  })
+  const wakeStatus = useWake(voiceSettings, voice.capturePhase !== 'idle', voice.speechPhase === 'playing', () => {
+    controller.current?.abort()
+    voice.stopSpeech()
+    if (view !== 'chat') { wakeNavigation.current = true; setView('chat') }
+    void voice.startRecording({ automaticEnd: true, autoSend: true })
+  }, (text) => setNotice({ kind: 'error', text }))
   const { cancelCapture, stopSpeech } = voice
 
   useEffect(() => {
@@ -60,14 +98,17 @@ function App() {
     async function initialize() {
       try {
         const db = await Store.open()
-        const [savedConversations, savedMemories, savedModel, savedAuto, savedAssistant, savedVoice] = await Promise.all([
-          db.conversations(), db.memories(), db.setting('model'), db.setting('automatic_memory'), db.setting('assistant_settings'), db.setting('voice_settings'),
+        const [savedConversations, savedMemories, savedModel, savedAuto, savedAssistant, savedVoice, savedSkills, savedMetrics] = await Promise.all([
+          db.conversations(), db.memories(), db.setting('model'), db.setting('automatic_memory'), db.setting('assistant_settings'), db.setting('voice_settings'), db.setting('local_skills'), db.setting('latency_metrics'),
         ])
         if (!active) return
         setStore(db)
         setConversations(savedConversations)
         setMemories(savedMemories)
         setAutoMemory(savedAuto !== 'false')
+        setSkillsEnabled(savedSkills === 'true')
+        metricsEnabledRef.current = savedMetrics === 'true'
+        setMetricsEnabled(metricsEnabledRef.current)
         let settingsError = ''
         if (savedAssistant !== undefined) {
           try {
@@ -78,15 +119,16 @@ function App() {
             settingsError = `Could not load assistant settings; defaults are in use. Open Settings to save valid settings. ${messageOf(error)}`
             setNotice({ kind: 'error', text: settingsError })
           }
-          if (savedVoice !== undefined) {
-            try {
-              const settings = voiceSettingsSchema.parse(JSON.parse(savedVoice))
-              setVoiceSettings(settings)
-              setVoiceDraft(settings)
-            } catch (error) {
-              settingsError += ` Could not load voice settings; voice is off. ${messageOf(error)}`
-              setNotice({ kind: 'error', text: settingsError.trim() })
-            }
+        }
+        if (savedVoice !== undefined) {
+          savedVoiceSettings.current = true
+          try {
+            const settings = voiceSettingsSchema.parse(JSON.parse(savedVoice))
+            setVoiceSettings(settings)
+            setVoiceDraft(settings)
+          } catch (error) {
+            settingsError += ` Could not load voice settings; voice is off. ${messageOf(error)}`
+            setNotice({ kind: 'error', text: settingsError.trim() })
           }
         }
         try {
@@ -111,17 +153,86 @@ function App() {
     }
   }, [])
 
+  useEffect(() => {
+    let active = true
+    void isAutostartEnabled().then((enabled) => { if (active) setAutostart(enabled) }).catch((error: unknown) => {
+      if (active) setNotice({ kind: 'error', text: `Could not check Windows startup setting: ${messageOf(error)}` })
+    })
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    if (!store) return
+    let active = true
+    let checking = false
+    let permissionWarning = false
+    async function checkReminders() {
+      if (checking) return
+      checking = true
+      try {
+        const [nextNotes, nextReminders] = await Promise.all([store!.notes(), store!.reminders()])
+        if (!active) return
+        setNotes(nextNotes)
+        setReminders(nextReminders)
+        const now = new Date()
+        setReminderTime(now.getTime())
+        const due = nextReminders.filter((reminder) => !reminder.notified_at && Date.parse(reminder.due_at) <= now.getTime())
+        if (!due.length) return
+        if (!await isPermissionGranted()) {
+          if (!permissionWarning && active) {
+            permissionWarning = true
+            setNotice({ kind: 'error', text: 'A reminder is due, but notification permission is unavailable. Open Skills to view it.' })
+          }
+          return
+        }
+        permissionWarning = false
+        for (const reminder of due) {
+          if (!active) return
+          const claimedAt = new Date().toISOString()
+          if (!await store!.claimReminder(reminder.id, claimedAt)) continue
+          try {
+            sendNotification({ title: 'VEER reminder', body: 'A reminder is due. Open VEER to view it.' })
+          } catch (error) {
+            await store!.releaseReminder(reminder.id, claimedAt)
+            throw error
+          }
+        }
+        if (active) setReminders(await store!.reminders())
+      } catch (error) {
+        if (active) setNotice({ kind: 'error', text: `Could not check local skills: ${messageOf(error)}` })
+      } finally {
+        checking = false
+      }
+    }
+    void checkReminders()
+    const timer = setInterval(() => void checkReminders(), 5000)
+    return () => { active = false; clearInterval(timer) }
+  }, [store])
+
   useEffect(() => { transcriptEnd.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages, streamed])
   useEffect(() => { document.title = assistantSettings.name }, [assistantSettings.name])
   useEffect(() => {
+    if (wakeNavigation.current && view === 'chat') { wakeNavigation.current = false; return }
     cancelCapture()
     stopSpeech()
-  }, [selectedId, view, cancelCapture, stopSpeech])
+  }, [view, cancelCapture, stopSpeech])
+  useEffect(() => {
+    if (createdConversation.current === selectedId && selectedId) {
+      createdConversation.current = undefined
+      return
+    }
+    cancelCapture()
+    stopSpeech()
+  }, [selectedId, cancelCapture, stopSpeech])
 
   async function refreshMemories(db: Store) {
     const version = ++memoryRefreshVersion.current
     const updated = await db.memories()
     if (version === memoryRefreshVersion.current) setMemories(updated)
+  }
+
+  function recordMetric(name: MetricName, milliseconds: number) {
+    if (metricsEnabledRef.current) setMeasurements((current) => addMeasurement(current, name, milliseconds))
   }
 
   async function refreshModels() {
@@ -156,28 +267,36 @@ function App() {
     } catch (error) { setNotice({ kind: 'error', text: `Could not delete conversation: ${messageOf(error)}` }) }
   }
 
-  async function sendMessage() {
-    const text = input.trim()
+  async function sendMessage(transcript?: string) {
+    const text = (transcript ?? input).trim()
     if (!store || !text || busy || controller.current) return
     if (text.length > 3000) {
       setNotice({ kind: 'error', text: 'Your message is longer than 3,000 characters. Edit it before sending.' })
       return
     }
-    if (!model || !models.includes(model)) {
+    const skill = skillsEnabled ? parseSkillCommand(text) : null
+    if (!skill && (!model || !models.includes(model))) {
       setNotice({ kind: 'error', text: 'Select an installed local model before sending a message.' })
       return
     }
+    voice.stopSpeech()
+    memoryQueue.current?.pause()
+    const started = performance.now()
+    turnStarted.current = started
+    firstTextAt.current = undefined
     const abort = new AbortController()
     controller.current = abort
     setBusy(true)
     setNotice(undefined)
     setStreamed('')
     let partial = ''
+    let committedAction: string | undefined
     let conversationId = selectedId
     try {
       if (!conversationId) {
         const conversation = await store.createConversation()
         conversationId = conversation.id
+        createdConversation.current = conversationId
         setSelectedId(conversationId)
       }
       const userMessage = await store.addMessage(conversationId, 'user', text)
@@ -185,27 +304,70 @@ function App() {
       const currentMessages = [...messages, userMessage]
       setMessages(currentMessages)
       setConversations(await store.conversations())
-      setPhase('Thinking locally')
-      const reply = await streamReply(model, currentMessages, memories, assistantSettings, abort.signal, (chunk) => { partial = chunk; setStreamed(chunk) })
+      setPhase(skill ? 'Running local skill' : 'Thinking locally')
+      voice.startSpeech()
+      let reply: { text: string; incomplete: boolean }
+      if (skill) {
+        let answer: string
+        abort.signal.throwIfAborted()
+        if (skill.kind === 'invalid') answer = skill.message
+        else if (skill.kind === 'add-note') {
+          await store.addNote(skill.text)
+          committedAction = 'The note was saved'
+          setNotes(await store.notes())
+          answer = 'Note saved locally.'
+        } else if (skill.kind === 'list-notes') {
+          const items = await store.notes()
+          answer = items.length ? `Your notes:\n${items.map((item) => `- ${item.text}`).join('\n')}` : 'You have no notes.'
+        } else {
+          const permitted = await isPermissionGranted() || await requestPermission() === 'granted'
+          if (!permitted) throw new Error('Notification permission is required for reminders and timers.')
+          abort.signal.throwIfAborted()
+          const due = new Date(Date.now() + skill.seconds * 1000)
+          await store.addReminder(skill.text, due.toISOString())
+          committedAction = 'The reminder was saved'
+          setReminders(await store.reminders())
+          answer = `Reminder set for ${due.toLocaleString()}. VEER must be running to notify you.`
+        }
+        reply = { text: answer, incomplete: false }
+        voice.pushSpeech(answer)
+      } else {
+        reply = await streamReply(model, currentMessages, memories, assistantSettings, abort.signal, (chunk) => {
+          if (!partial && chunk) {
+            firstTextAt.current = performance.now()
+            recordMetric('first-text', firstTextAt.current - started)
+          }
+          voice.pushSpeech(chunk.slice(partial.length))
+          partial = chunk
+          setStreamed(chunk)
+        })
+      }
+      recordMetric('response', performance.now() - started)
+      voice.finishSpeech()
       const answer = await store.addMessage(conversationId, 'assistant', reply.incomplete ? `${reply.text}\n\n[Incomplete: response reached the continuation limit.]` : reply.text)
       partial = ''
       setMessages((current) => [...current, answer])
       setStreamed('')
       setConversations(await store.conversations())
-      void voice.speak(reply.text)
       if (reply.incomplete) setNotice({ kind: 'info', text: 'The response reached the continuation limit and may be incomplete.' })
-      if (autoMemory) {
+      if (autoMemory && !skill) {
         const queue = memoryQueue.current
         if (!queue) setNotice({ kind: 'error', text: 'Your conversation was saved, but memory checking is unavailable.' })
-        else queue.enqueue(async (signal) => {
-          const candidates = await extractMemories(model, text, signal)
-          if (signal.aborted) return
-          const sourceTitle = `Conversation on ${new Date(userMessage.created_at).toLocaleDateString()}`
-          await store.addMemoryCandidates(candidates, text, sourceTitle)
-          if (!signal.aborted) await refreshMemories(store)
-        })
+        else {
+          const queuedAt = performance.now()
+          let measured = false
+          queue.enqueue(async (signal, beginCommit) => {
+            if (!measured) { measured = true; recordMetric('memory-delay', performance.now() - queuedAt) }
+            const candidates = await extractMemories(model, text, signal)
+            if (!beginCommit()) return
+            const sourceTitle = `Conversation on ${new Date(userMessage.created_at).toLocaleDateString()}`
+            await store.addMemoryCandidates(candidates, text, sourceTitle)
+            if (!signal.aborted) await refreshMemories(store)
+          })
+        }
       }
     } catch (error) {
+      voice.stopSpeech()
       if (abort.signal.aborted) {
         if (partial && conversationId) {
           try {
@@ -223,9 +385,10 @@ function App() {
             return
           }
         }
-        setNotice({ kind: 'error', text: `Could not get a response from local Ollama: ${messageOf(error)}` })
+        setNotice({ kind: 'error', text: `${committedAction ? `${committedAction}, but the response could not be completed` : skill ? 'Local skill failed' : 'Could not get a response from local Ollama'}: ${messageOf(error)}` })
       }
     } finally {
+      memoryQueue.current?.resume()
       setStreamed('')
       setPhase('')
       setBusy(false)
@@ -237,6 +400,51 @@ function App() {
     if (!store) return
     try { await store.setSetting('model', next); setModel(next) }
     catch (error) { setNotice({ kind: 'error', text: `Could not save model selection: ${messageOf(error)}` }) }
+  }
+
+  async function changeSkills(enabled: boolean) {
+    if (!store) return
+    try { await store.setSetting('local_skills', String(enabled)); setSkillsEnabled(enabled) }
+    catch (error) { setNotice({ kind: 'error', text: `Could not save skill setting: ${messageOf(error)}` }) }
+  }
+
+  async function pauseWake() {
+    if (!store) return
+    const updated = { ...voiceSettings, wakeEnabled: false }
+    setVoiceSettings(updated)
+    setVoiceDraft((draft) => ({ ...draft, wakeEnabled: false }))
+    try { await store.setSetting('voice_settings', JSON.stringify(updated)) }
+    catch (error) { setNotice({ kind: 'error', text: `Wake-word listening is paused, but the setting could not be saved: ${messageOf(error)}` }) }
+  }
+
+  async function changeAutostart(enabled: boolean) {
+    if (savingAutostart) return
+    setSavingAutostart(true)
+    try {
+      if (enabled) await enableAutostart()
+      else await disableAutostart()
+      setAutostart(await isAutostartEnabled())
+    } catch (error) {
+      setNotice({ kind: 'error', text: `Could not change Windows startup setting: ${messageOf(error)}` })
+    } finally { setSavingAutostart(false) }
+  }
+
+  async function changeMetrics(enabled: boolean) {
+    if (!store) return
+    try {
+      await store.setSetting('latency_metrics', String(enabled))
+      metricsEnabledRef.current = enabled
+      setMetricsEnabled(enabled)
+      if (!enabled) setMeasurements({})
+    } catch (error) { setNotice({ kind: 'error', text: `Could not save latency setting: ${messageOf(error)}` }) }
+  }
+
+  async function removeSkillItem(kind: 'note' | 'reminder', id: string) {
+    if (!store) return
+    try {
+      if (kind === 'note') { await store.deleteNote(id); setNotes(await store.notes()) }
+      else { await store.deleteReminder(id); setReminders(await store.reminders()) }
+    } catch (error) { setNotice({ kind: 'error', text: `Could not remove ${kind}: ${messageOf(error)}` }) }
   }
 
   async function changeAutomaticMemory(enabled: boolean) {
@@ -278,9 +486,14 @@ function App() {
       setNotice({ kind: 'error', text: 'Configure the Piper executable and voice model before enabling spoken replies.' })
       return
     }
+    if (result.data.enabled && result.data.wakeEnabled && (!result.data.wakePython || !result.data.wakeModel)) {
+      setNotice({ kind: 'error', text: 'Configure the wake-word Python executable and ONNX model before enabling wake-word listening.' })
+      return
+    }
     setSavingVoice(true)
     try {
       await store.setSetting('voice_settings', JSON.stringify(result.data))
+      savedVoiceSettings.current = true
       voice.cancelCapture()
       voice.stopSpeech()
       setVoiceSettings(result.data)
@@ -317,6 +530,7 @@ function App() {
         <div className="section-label">YOUR SPACE</div>
         <button className={`side-link ${view === 'chat' ? 'active' : ''}`} onClick={() => setView('chat')}><MessageSquare size={17} /> Conversations <span>{conversations.length}</span></button>
         <button className={`side-link ${view === 'memory' ? 'active' : ''}`} onClick={() => setView('memory')}><Brain size={17} /> Memory <span>{pending.length > 0 ? `${saved.length} saved, ${pending.length} to review` : saved.length}</span></button>
+        <button className={`side-link ${view === 'skills' ? 'active' : ''}`} onClick={() => setView('skills')}><ClipboardList size={17} /> Skills <span>{reminders.filter((item) => !item.notified_at).length}</span></button>
         <button className={`side-link ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}><Settings size={17} /> Settings</button>
         <div className="section-label history-label">RECENT CONVERSATIONS</div>
         <div className="conversation-list">
@@ -326,11 +540,11 @@ function App() {
             {deleteId === conversation.id ? <><button className="icon-button danger" title="Confirm deletion" aria-label={`Confirm deleting ${conversation.title}`} onClick={() => void deleteConversation(conversation.id)}><Check size={15} /></button><button className="icon-button" title="Cancel deletion" aria-label="Cancel deletion" onClick={() => setDeleteId(undefined)}><X size={15} /></button></> : <button disabled={busy} className="icon-button delete-chat" title="Delete conversation" aria-label={`Delete ${conversation.title}`} onClick={() => setDeleteId(conversation.id)}><Trash2 size={15} /></button>}
           </div>)}
         </div>
-        <div className="sidebar-footer"><ShieldCheck size={18} /><div><strong>Local connection</strong><span>Disable Ollama cloud for offline use.</span></div></div>
+        <div className="sidebar-footer"><ShieldCheck size={18} /><div><strong>{wakeStatus === 'listening' ? 'Microphone listening' : wakeStatus === 'starting' ? 'Starting wake word' : wakeStatus === 'error' ? 'Wake word stopped' : 'Local connection'}</strong><span>{wakeStatus === 'listening' ? 'Wake-word detection is active.' : 'Disable Ollama cloud for offline use.'}</span>{voiceSettings.enabled && voiceSettings.wakeEnabled && <button className="voice-button" type="button" onClick={() => void pauseWake()}>Pause wake word</button>}</div></div>
       </aside>
       <main className="main">
         <header className="topbar">
-          <div><div className="eyebrow">{view === 'chat' ? 'YOUR ASSISTANT' : 'YOUR PERSONALIZATION'}</div><h1>{view === 'chat' ? selected?.title ?? 'New conversation' : view === 'memory' ? 'Memory' : 'Settings'}</h1></div>
+          <div><div className="eyebrow">{view === 'chat' ? 'YOUR ASSISTANT' : 'YOUR PERSONALIZATION'}</div><h1>{view === 'chat' ? selected?.title ?? 'New conversation' : view === 'memory' ? 'Memory' : view === 'skills' ? 'Skills' : 'Settings'}</h1></div>
           <div className="top-actions">
             <div className="model-select"><span className="online-dot" /><select aria-label="Local model" value={model} disabled={busy || models.length === 0} onChange={(event) => void changeModel(event.target.value)}>{models.length === 0 && <option value="">No model available</option>}{models.map((name) => <option key={name} value={name}>{name}</option>)}</select><ChevronDown size={14} /></div>
             <button className="icon-button refresh" disabled={busy} title="Refresh local models" aria-label="Refresh local models" onClick={() => void refreshModels()}><RefreshCw size={17} /></button>
@@ -352,7 +566,7 @@ function App() {
               : voice.capturePhase !== 'idle'
                 ? <button className="voice-button" type="button" onClick={voice.cancelCapture}>Cancel {voice.capturePhase === 'transcribing' ? 'transcription' : 'microphone'}</button>
                 : <button className="voice-button" type="button" disabled={busy || !store} onClick={() => void voice.startRecording()}><Mic size={16} /> Listen</button>)}
-            {busy ? <button className="send-button stop" title="Stop" aria-label="Stop generation" onClick={() => controller.current?.abort()}><Square size={16} fill="currentColor" /></button> : <button className="send-button" disabled={!input.trim() || !model || !store || voice.capturePhase !== 'idle'} aria-label="Send message" onClick={() => void sendMessage()}><ArrowUp size={20} /></button>}
+            {busy ? <button className="send-button stop" title="Stop" aria-label="Stop generation" onClick={() => { controller.current?.abort(); voice.stopSpeech() }}><Square size={16} fill="currentColor" /></button> : <button className="send-button" disabled={!input.trim() || (!model && !(skillsEnabled && parseSkillCommand(input))) || !store || voice.capturePhase !== 'idle'} aria-label="Send message" onClick={() => void sendMessage()}><ArrowUp size={20} /></button>}
           </div></div></div><p className="disclaimer">AI can make mistakes. Check important information. Shift + Enter for a new line.</p></div>
         </div> : view === 'memory' ? <div className="memory-page">
           <div className="memory-intro"><div className="memory-intro-icon"><Brain size={24} /></div><div><h2>A little more personal</h2><p>Useful details help your assistant respond with you in mind. You’re always in control.</p></div></div>
@@ -361,6 +575,18 @@ function App() {
           {pending.length > 0 && <MemorySection title="Needs your review" subtitle="Potentially sensitive details are not used until you approve them." items={pending} disabled={busy} editId={editId} editText={editText} setEditText={setEditText} startEdit={(item) => { setEditId(item.id); setEditText(item.text) }} cancelEdit={() => setEditId(undefined)} update={updateMemory} />}
           <MemorySection title="Saved memories" subtitle="Edit or remove anything your assistant remembers." items={saved} disabled={busy} editId={editId} editText={editText} setEditText={setEditText} startEdit={(item) => { setEditId(item.id); setEditText(item.text) }} cancelEdit={() => setEditId(undefined)} update={updateMemory} />
           <div className="storage-note"><Database size={16} /> Memories and conversation history are stored separately. Deleting a conversation does not delete memories.</div>
+        </div> : view === 'skills' ? <div className="memory-page">
+          <div className="memory-intro"><div className="memory-intro-icon"><ClipboardList size={24} /></div><div><h2>Local skills</h2><p>Notes, reminders, and timers stay on this device.</p></div></div>
+          <div className="setting-card"><div><strong>Enable local skills</strong><p>Recognized requests run automatically. Existing reminders remain active when this is off.</p></div><label className="switch"><input type="checkbox" checked={skillsEnabled} disabled={!store || busy} onChange={(event) => void changeSkills(event.target.checked)} /><span /><span className="sr-only">Enable local skills</span></label></div>
+          <p className="privacy-note">Try “make a note: buy milk”, “show my notes”, “remind me in 5 minutes to stretch”, or “set a timer for 5 minutes”. VEER must be running to notify you; missed reminders appear after reopening. Notification permission is required.</p>
+          <section className="memory-section"><div className="section-heading"><h3>Notes <span>{notes.length}</span></h3></div><div className="memory-list">
+            {notes.map((item) => <div className="memory-item" key={item.id}><div className="memory-content"><p>{item.text}</p></div><button className="icon-button" aria-label="Delete note" onClick={() => void removeSkillItem('note', item.id)}><Trash2 size={16} /></button></div>)}
+            {!notes.length && <div className="empty-memory">No notes yet.</div>}
+          </div></section>
+          <section className="memory-section"><div className="section-heading"><h3>Reminders and timers <span>{reminders.length}</span></h3></div><div className="memory-list">
+            {reminders.map((item) => <div className="memory-item" key={item.id}><div className="memory-content"><p>{item.text}</p><span>{new Date(item.due_at).toLocaleString()}{item.notified_at ? ' · Notification requested' : Date.parse(item.due_at) <= reminderTime ? ' · Due' : ' · Scheduled'}</span></div><button className="icon-button" aria-label="Delete reminder" onClick={() => void removeSkillItem('reminder', item.id)}><Trash2 size={16} /></button></div>)}
+            {!reminders.length && <div className="empty-memory">No reminders yet.</div>}
+          </div></section>
         </div> : <div className="memory-page">
           <div className="memory-intro"><div className="memory-intro-icon"><Settings size={24} /></div><div><h2>Make your assistant yours</h2><p>Choose its name and how it responds. Changes apply to new replies.</p></div></div>
           <form className="assistant-settings" onSubmit={(event) => { event.preventDefault(); void saveAssistantSettings() }}>
@@ -376,15 +602,40 @@ function App() {
           </form>
           <div className="voice-settings-heading"><h3>Local voice</h3><p>Voice is off by default. Recordings are transcribed locally and added to your message for review.</p></div>
           <form className="assistant-settings" onSubmit={(event) => { event.preventDefault(); void saveVoiceSettings() }}>
-            <label className="proactive-setting"><input type="checkbox" checked={voiceDraft.enabled} disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, enabled: event.target.checked })} /><span>Enable microphone input</span></label>
+            <label className="proactive-setting"><input type="checkbox" checked={voiceDraft.enabled} disabled={!store || busy || savingVoice} onChange={(event) => {
+              const enabled = event.target.checked
+              const enableSpeech = enabled && !savedVoiceSettings.current && !speechDefaultApplied.current
+              if (enableSpeech) speechDefaultApplied.current = true
+              setVoiceDraft({ ...voiceDraft, enabled, speakReplies: enableSpeech || voiceDraft.speakReplies })
+            }} /><span>Enable microphone input</span></label>
+            <label className="proactive-setting"><input type="checkbox" checked={voiceDraft.automaticEnd} disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, automaticEnd: event.target.checked })} /><span>Automatically stop recording after speech</span></label>
+            <label className="proactive-setting"><input type="checkbox" checked={voiceDraft.autoSend} disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, autoSend: event.target.checked })} /><span>Automatically send voice transcripts when the composer is empty</span></label>
+            <label className="proactive-setting"><input type="checkbox" checked={voiceDraft.wakeEnabled} disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, wakeEnabled: event.target.checked })} /><span>Listen locally for the configured wake word</span></label>
+            <label className="proactive-setting"><input type="checkbox" checked={voiceDraft.wakeBackground} disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, wakeBackground: event.target.checked })} /><span>Keep listening when VEER is minimized</span></label>
+            <label className="proactive-setting"><input type="checkbox" checked={autostart ?? false} disabled={autostart === undefined || savingAutostart} onChange={(event) => void changeAutostart(event.target.checked)} /><span>Start VEER when I sign in to Windows</span></label>
+            <label>Wake-word Python executable<input value={voiceDraft.wakePython} placeholder="C:\path\to\python.exe" disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, wakePython: event.target.value })} /></label>
+            <label>Wake-word ONNX model<input value={voiceDraft.wakeModel} placeholder="C:\path\to\wake-word.onnx" disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, wakeModel: event.target.value })} /></label>
             <label>Whisper executable<input value={voiceDraft.whisperExecutable} placeholder="C:\path\to\whisper-cli.exe" disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, whisperExecutable: event.target.value })} /></label>
             <label>Whisper model<input value={voiceDraft.whisperModel} placeholder="C:\path\to\ggml-base.en.bin" disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, whisperModel: event.target.value })} /></label>
             <label className="proactive-setting"><input type="checkbox" checked={voiceDraft.speakReplies} disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, speakReplies: event.target.checked })} /><span>Automatically speak replies with Piper when voice is enabled</span></label>
             <label>Piper executable<input value={voiceDraft.piperExecutable} placeholder="C:\path\to\piper.exe" disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, piperExecutable: event.target.value })} /></label>
             <label>Piper voice model<input value={voiceDraft.piperModel} placeholder="C:\path\to\voice.onnx" disabled={!store || busy || savingVoice} onChange={(event) => setVoiceDraft({ ...voiceDraft, piperModel: event.target.value })} /></label>
-            <p>Use trusted local executables and models. Microphone permission is requested only when you press Listen.</p>
+            <p>Use trusted local executables and models. Microphone permission is requested when you start recording or enable wake-word listening.</p>
             <div className="settings-actions"><button type="submit" disabled={!store || busy || savingVoice}>Save voice settings</button></div>
           </form>
+          <div className="voice-settings-heading"><h3>Local latency measurements</h3><p>Optional timing only; no message text is collected. Measurements stay in memory until VEER closes.</p></div>
+          <div className="setting-card"><div><strong>Measure response latency</strong><p>Shows the latest 50 timings per category, in milliseconds.</p></div><label className="switch"><input type="checkbox" checked={metricsEnabled} disabled={!store || busy} onChange={(event) => void changeMetrics(event.target.checked)} /><span /><span className="sr-only">Measure response latency</span></label></div>
+          {metricsEnabled && <div className="memory-list">{([
+            ['transcription', 'End of recording to transcript'],
+            ['first-text', 'Send to first text'],
+            ['first-speech', 'Send to first audio'],
+            ['text-to-speech', 'First text to first audio'],
+            ['response', 'Send to response completion'],
+            ['memory-delay', 'Memory queue delay'],
+          ] as [MetricName, string][]).map(([name, label]) => {
+            const summary = summarizeMeasurements(measurements[name] ?? [])
+            return <div className="memory-item" key={name}><div className="memory-content"><p>{label}</p><span>{summary ? `${summary.count} samples · median ${Math.round(summary.median)} ms · p95 ${Math.round(summary.p95)} ms` : 'No samples yet'}</span></div></div>
+          })}</div>}
         </div>}
       </main>
     </div>

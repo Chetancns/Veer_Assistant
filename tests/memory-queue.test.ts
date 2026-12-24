@@ -33,6 +33,48 @@ describe('background memory queue', () => {
     expect(errors).toEqual([failure])
   })
 
+  it('pauses and retries an interrupted extraction without losing queued work', async () => {
+    const started = deferred()
+    const events: string[] = []
+    const queue = new MemoryQueue(() => {}, (error) => { throw error })
+    let attempts = 0
+    queue.enqueue(async (signal, beginCommit) => {
+      attempts++
+      events.push(`start ${attempts}`)
+      if (attempts === 1) {
+        started.resolve()
+        await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+      }
+      if (beginCommit()) events.push('committed')
+    })
+    queue.enqueue(async () => { events.push('next') })
+    await started.promise
+    queue.pause()
+    await vi.waitFor(() => expect(events).toEqual(['start 1']))
+    queue.resume()
+    await vi.waitFor(() => expect(events).toEqual(['start 1', 'start 2', 'committed', 'next']))
+  })
+
+  it('does not interrupt a memory commit already in progress', async () => {
+    const started = deferred()
+    const finish = deferred()
+    const job = vi.fn(async (_signal: AbortSignal, beginCommit: () => boolean) => {
+      expect(beginCommit()).toBe(true)
+      started.resolve()
+      await finish.promise
+    })
+    const queue = new MemoryQueue(() => {}, (error) => { throw error })
+    queue.enqueue(job)
+    await started.promise
+    queue.pause()
+    finish.resolve()
+    queue.resume()
+    const next = vi.fn()
+    queue.enqueue(next)
+    await vi.waitFor(() => expect(next).toHaveBeenCalledOnce())
+    expect(job).toHaveBeenCalledTimes(1)
+  })
+
   it('aborts running checks and skips queued checks on disposal', async () => {
     const started = deferred()
     const finished = deferred()

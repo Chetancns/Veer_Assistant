@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { cancelVoice, encodeWav, synthesize, transcribe } from './voice'
 import type { VoiceSettings } from './voice'
+import { SpeechQueue } from './speech-queue'
+import { SpeechEndpoint } from './speech-endpoint'
 
 type Capture = {
   stream: MediaStream
@@ -8,25 +10,32 @@ type Capture = {
   processor: ScriptProcessorNode
   chunks: Float32Array[]
   count: number
+  endpoint?: SpeechEndpoint
+  autoSend: boolean
 }
 
-export function useVoice(settings: VoiceSettings, onTranscript: (text: string) => void, onError: (message: string) => void) {
+export function useVoice(settings: VoiceSettings, onTranscript: (text: string, autoSend: boolean) => void, onError: (message: string) => void, onTranscriptionTime: (milliseconds: number) => void, onSpeechStart: (startedAt: number) => void) {
   const [capturePhase, setCapturePhase] = useState<'idle' | 'requesting' | 'listening' | 'transcribing'>('idle')
   const [speechPhase, setSpeechPhase] = useState<'idle' | 'preparing' | 'playing'>('idle')
   const capture = useRef<Capture | null>(null)
   const captureVersion = useRef(0)
   const speechVersion = useRef(0)
-  const player = useRef<{ context: AudioContext; source: AudioBufferSourceNode } | null>(null)
+  const player = useRef<{ context: AudioContext; source: AudioBufferSourceNode; resolve: () => void } | null>(null)
+  const speechQueue = useRef<SpeechQueue<ArrayBuffer> | null>(null)
   const transcriptionJob = useRef<string | null>(null)
   const synthesisJob = useRef<string | null>(null)
   const mounted = useRef(true)
   const settingsRef = useRef(settings)
   const transcriptRef = useRef(onTranscript)
   const errorRef = useRef(onError)
+  const transcriptionTimeRef = useRef(onTranscriptionTime)
+  const speechStartRef = useRef(onSpeechStart)
   useLayoutEffect(() => {
     settingsRef.current = settings
     transcriptRef.current = onTranscript
     errorRef.current = onError
+    transcriptionTimeRef.current = onTranscriptionTime
+    speechStartRef.current = onSpeechStart
   })
 
   const releaseCapture = useCallback((current: Capture) => {
@@ -49,6 +58,8 @@ export function useVoice(settings: VoiceSettings, onTranscript: (text: string) =
 
   const stopSpeech = useCallback(() => {
     speechVersion.current++
+    speechQueue.current?.stop()
+    speechQueue.current = null
     if (synthesisJob.current) {
       void cancelVoice(synthesisJob.current).catch((error: unknown) => errorRef.current(`Could not stop speech: ${String(error)}`))
       synthesisJob.current = null
@@ -57,7 +68,7 @@ export function useVoice(settings: VoiceSettings, onTranscript: (text: string) =
     player.current = null
     if (current) {
       current.source.stop()
-      void current.context.close().catch((error: unknown) => console.error('Could not close speech audio:', error))
+      current.resolve()
     }
     if (mounted.current) setSpeechPhase('idle')
   }, [])
@@ -71,13 +82,17 @@ export function useVoice(settings: VoiceSettings, onTranscript: (text: string) =
     setCapturePhase('transcribing')
     const jobId = crypto.randomUUID()
     transcriptionJob.current = jobId
+    const started = performance.now()
     try {
       const samples = new Float32Array(current.count)
       let offset = 0
       for (const chunk of current.chunks) { samples.set(chunk, offset); offset += chunk.length }
       if (!samples.length) throw new Error('No microphone audio was recorded.')
       const text = await transcribe(settingsRef.current, encodeWav(samples, current.context.sampleRate), jobId)
-      if (mounted.current && version === captureVersion.current) transcriptRef.current(text)
+      if (mounted.current && version === captureVersion.current) {
+        transcriptionTimeRef.current(performance.now() - started)
+        transcriptRef.current(text, current.autoSend)
+      }
     } catch (error) {
       if (mounted.current && version === captureVersion.current) errorRef.current(`Voice transcription failed: ${error instanceof Error ? error.message : String(error)}`)
     } finally {
@@ -86,7 +101,7 @@ export function useVoice(settings: VoiceSettings, onTranscript: (text: string) =
     }
   }, [releaseCapture])
 
-  const startRecording = useCallback(async () => {
+  const startRecording = useCallback(async (options?: { automaticEnd?: boolean; autoSend?: boolean }) => {
     if (!settingsRef.current.enabled) return
     if (!settingsRef.current.whisperExecutable || !settingsRef.current.whisperModel) {
       errorRef.current('Configure Whisper and its model in Settings first.')
@@ -109,13 +124,17 @@ export function useVoice(settings: VoiceSettings, onTranscript: (text: string) =
       source.connect(processor)
       processor.connect(mute)
       mute.connect(context.destination)
-      const current: Capture = { stream, context, processor, chunks: [], count: 0 }
+      const current: Capture = {
+        stream, context, processor, chunks: [], count: 0,
+        endpoint: (options?.automaticEnd ?? settingsRef.current.automaticEnd) ? new SpeechEndpoint(context.sampleRate) : undefined,
+        autoSend: options?.autoSend ?? settingsRef.current.autoSend,
+      }
       capture.current = current
       processor.onaudioprocess = (event) => {
         const remaining = Math.max(0, Math.floor(context!.sampleRate * 30) - current.count)
         const chunk = event.inputBuffer.getChannelData(0).slice(0, remaining)
         if (chunk.length) { current.chunks.push(chunk); current.count += chunk.length }
-        if (remaining <= event.inputBuffer.length) void finishRecording()
+        if (remaining <= event.inputBuffer.length || current.endpoint?.push(chunk)) void finishRecording()
       }
       await context.resume()
       if (version === captureVersion.current && mounted.current) setCapturePhase('listening')
@@ -133,51 +152,63 @@ export function useVoice(settings: VoiceSettings, onTranscript: (text: string) =
     }
   }, [finishRecording, releaseCapture, stopSpeech])
 
-  const speak = useCallback(async (text: string) => {
-    if (!settingsRef.current.enabled || !settingsRef.current.speakReplies) return
+  const startSpeech = useCallback(() => {
     stopSpeech()
+    if (!settingsRef.current.enabled || !settingsRef.current.speakReplies) return
     const version = speechVersion.current
-    setSpeechPhase('preparing')
-    let context: AudioContext | undefined
-    const jobId = crypto.randomUUID()
-    synthesisJob.current = jobId
-    try {
-      const audio = await synthesize(settingsRef.current, text, jobId)
-      if (synthesisJob.current === jobId) synthesisJob.current = null
-      if (!mounted.current || version !== speechVersion.current) return
-      context = new AudioContext()
-      const decoded = await context.decodeAudioData(audio)
-      if (!mounted.current || version !== speechVersion.current) { await context.close(); return }
-      const source = context.createBufferSource()
-      source.buffer = decoded
-      source.connect(context.destination)
-      source.onended = () => {
-        if (player.current?.source !== source) return
-        player.current = null
-        void context!.close().catch((error: unknown) => console.error('Could not close speech audio:', error))
-        if (mounted.current) setSpeechPhase('idle')
+    let started = false
+    const queue = new SpeechQueue<ArrayBuffer>(async (text) => {
+      if (!player.current) setSpeechPhase('preparing')
+      const jobId = crypto.randomUUID()
+      synthesisJob.current = jobId
+      try {
+        return await synthesize(settingsRef.current, text, jobId)
+      } finally {
+        if (synthesisJob.current === jobId) synthesisJob.current = null
       }
-      await context.resume()
-      if (version !== speechVersion.current) { await context.close(); return }
-      source.start()
-      player.current = { source, context }
-      setSpeechPhase('playing')
-    } catch (error) {
-      if (context && context.state !== 'closed') await context.close()
-      if (player.current?.context === context) player.current = null
-      if (mounted.current && version === speechVersion.current) {
+    }, async (audio) => {
+      if (!mounted.current || version !== speechVersion.current) return
+      const context = new AudioContext()
+      try {
+        const decoded = await context.decodeAudioData(audio)
+        if (!mounted.current || version !== speechVersion.current) return
+        const source = context.createBufferSource()
+        source.buffer = decoded
+        source.connect(context.destination)
+        await context.resume()
+        if (!mounted.current || version !== speechVersion.current) return
+        await new Promise<void>((resolve) => {
+          source.onended = () => resolve()
+          source.start()
+          if (!started) { started = true; speechStartRef.current(performance.now()) }
+          player.current = { source, context, resolve }
+          setSpeechPhase('playing')
+        })
+      } finally {
+        if (player.current?.context === context) player.current = null
+        if (context.state !== 'closed') await context.close()
+      }
+    }, () => {
+      if (speechQueue.current === queue) {
+        speechQueue.current = null
         setSpeechPhase('idle')
+      }
+    }, (error) => {
+      if (mounted.current && version === speechVersion.current) {
+        stopSpeech()
         errorRef.current(`Could not speak the reply: ${error instanceof Error ? error.message : String(error)}`)
       }
-    } finally {
-      if (synthesisJob.current === jobId) synthesisJob.current = null
-    }
+    })
+    speechQueue.current = queue
   }, [stopSpeech])
+
+  const pushSpeech = useCallback((delta: string) => speechQueue.current?.push(delta), [])
+  const finishSpeech = useCallback(() => speechQueue.current?.finish(), [])
 
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false; cancelCapture(); stopSpeech() }
   }, [cancelCapture, stopSpeech])
 
-  return { capturePhase, speechPhase, startRecording, finishRecording, cancelCapture, speak, stopSpeech }
+  return { capturePhase, speechPhase, startRecording, finishRecording, cancelCapture, startSpeech, pushSpeech, finishSpeech, stopSpeech }
 }
